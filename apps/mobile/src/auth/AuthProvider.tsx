@@ -17,8 +17,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const expiring = useRef(false);
 
   const clear = useCallback(async () => {
-    getApiClient().setToken(null);
-    await secureStorage.deleteItem(TOKEN_KEY);
+    // Clear memory and query state even if the API URL or OS keystore is temporarily unavailable.
+    try {
+      getApiClient().setToken(null);
+    } catch {
+      // The API client may not be configured during startup.
+    }
+    try {
+      await secureStorage.deleteItem(TOKEN_KEY);
+    } catch {
+      // A keystore failure must not leave the current app session authenticated.
+    }
     qc.clear();
     setUser(null);
     setStatus("signedOut");
@@ -28,7 +37,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUnauthorizedHandler(() => {
       if (expiring.current) return;
       expiring.current = true;
-      void clear().then(() => {
+      void clear().finally(() => {
         toast.show({ message: "Your session expired. Please log in again.", tone: "error" });
         expiring.current = false;
       });
@@ -39,13 +48,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let alive = true;
     void (async () => {
-      const token = await secureStorage.getItem(TOKEN_KEY);
-      if (!token) { if (alive) setStatus("signedOut"); return; }
-      getApiClient().setToken(token);
       try {
+        const token = await secureStorage.getItem(TOKEN_KEY);
+        if (!alive) return;
+        if (!token) {
+          setStatus("signedOut");
+          return;
+        }
+        getApiClient().setToken(token);
         const me = await getApiClient().me();
-        if (alive) { setUser(me); setStatus("signedIn"); }
+        if (alive) {
+          setUser(me);
+          setStatus("signedIn");
+        }
       } catch {
+        // Includes SecureStore read failures, a missing API URL, and expired persisted sessions.
         if (alive) await clear();
       }
     })();
