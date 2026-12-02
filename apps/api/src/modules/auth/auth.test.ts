@@ -118,6 +118,18 @@ describe('POST /v1/auth/otp/request', () => {
     await requestOtp('98765 43210');
     expect((await requestOtp('98765 43211')).statusCode).toBe(202);
   });
+
+  it('serializes simultaneous OTP requests for the same phone', async () => {
+    await warmPool(ctx);
+    const results = await Promise.all(Array.from({ length: 4 }, () => requestOtp()));
+
+    expect(results.filter((result) => result.statusCode === 202)).toHaveLength(1);
+    expect(results.filter((result) => result.statusCode === 429)).toHaveLength(3);
+    expect(ctx.otp.sent).toHaveLength(1);
+
+    const rows = (await ctx.db.execute(sql`select count(*)::int as count from otp_challenges`)).rows as { count: number }[];
+    expect(rows[0]!.count).toBe(1);
+  });
 });
 
 describe('POST /v1/auth/otp/verify', () => {
