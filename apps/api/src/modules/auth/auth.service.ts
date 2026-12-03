@@ -45,31 +45,34 @@ export function createAuthService({ db, clock, otpSender, config }: AuthServiceD
     createHmac('sha256', config.OTP_SECRET).update(`${phone}:${code}`).digest('hex');
 
   async function requestOtp(phone: string): Promise<{ expiresInSeconds: number; resendAfterSeconds: number }> {
-    const now = clock.now();
+    // Serialize requests for the same phone across all API instances. Without this lock, parallel requests can
+    // all pass the read-then-check limits before any of them inserts a challenge.
+    const { code, expiresAt } = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${phone}, 0))`);
 
-    // Per-phone limits live in the database so they survive restarts and work across server instances.
-    const recent = await db
-      .select({ createdAt: otpChallenges.createdAt })
-      .from(otpChallenges)
-      .where(and(eq(otpChallenges.phoneE164, phone), gt(otpChallenges.createdAt, new Date(now.getTime() - HOUR_MS))))
-      .orderBy(desc(otpChallenges.createdAt));
+      const now = clock.now();
+      // Per-phone limits live in the database so they survive restarts and work across server instances.
+      const recent = await tx
+        .select({ createdAt: otpChallenges.createdAt })
+        .from(otpChallenges)
+        .where(and(eq(otpChallenges.phoneE164, phone), gt(otpChallenges.createdAt, new Date(now.getTime() - HOUR_MS))))
+        .orderBy(desc(otpChallenges.createdAt));
 
-    const latest = recent[0];
-    if (latest) {
-      const elapsed = (now.getTime() - latest.createdAt.getTime()) / 1000;
-      if (elapsed < RESEND_COOLDOWN_SECONDS) throw rateLimited(Math.ceil(RESEND_COOLDOWN_SECONDS - elapsed));
-    }
-    if (recent.length >= MAX_OTP_REQUESTS_PER_HOUR) {
-      // A slot frees up when the oldest request in the window ages past one hour.
-      const oldest = recent[MAX_OTP_REQUESTS_PER_HOUR - 1]!;
-      throw rateLimited(Math.ceil((oldest.createdAt.getTime() + HOUR_MS - now.getTime()) / 1000));
-    }
+      const latest = recent[0];
+      if (latest) {
+        const elapsed = (now.getTime() - latest.createdAt.getTime()) / 1000;
+        if (elapsed < RESEND_COOLDOWN_SECONDS) throw rateLimited(Math.ceil(RESEND_COOLDOWN_SECONDS - elapsed));
+      }
+      if (recent.length >= MAX_OTP_REQUESTS_PER_HOUR) {
+        // A slot frees up when the oldest request in the window ages past one hour.
+        const oldest = recent[MAX_OTP_REQUESTS_PER_HOUR - 1]!;
+        throw rateLimited(Math.ceil((oldest.createdAt.getTime() + HOUR_MS - now.getTime()) / 1000));
+      }
 
-    // randomInt is a CSPRNG; Math.random must never be used for codes.
-    const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
-    const expiresAt = new Date(now.getTime() + OTP_TTL_SECONDS * 1000);
+      // randomInt is a CSPRNG; Math.random must never be used for codes.
+      const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+      const expiresAt = new Date(now.getTime() + OTP_TTL_SECONDS * 1000);
 
-    await db.transaction(async (tx) => {
       // Only the newest code is ever valid: retire any earlier ones for this phone.
       await tx
         .update(otpChallenges)
@@ -78,6 +81,8 @@ export function createAuthService({ db, clock, otpSender, config }: AuthServiceD
       await tx
         .insert(otpChallenges)
         .values({ phoneE164: phone, codeHash: hashCode(phone, code), expiresAt, createdAt: now });
+
+      return { code, expiresAt };
     });
 
     await otpSender.send(phone, code, expiresAt);
